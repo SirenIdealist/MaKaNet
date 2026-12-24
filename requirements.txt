@@ -1,0 +1,29 @@
+# MaKaNet requirements.
+#
+# MaKaNet is pinned to the single supported Ultralytics release.
+
+# Core (the exact dependency MaKaNet extends)
+setuptools>=68,<81
+ultralytics==8.0.124
+
+# Deep learning
+torch>=1.8.0
+torchvision>=0.9.0
+
+# Scientific / imaging
+numpy>=1.21.0
+opencv-python>=4.6.0
+Pillow>=7.1.2
+PyYAML>=5.3.1
+scipy>=1.4.1
+
+# Plotting / logging
+matplotlib>=3.2.2
+pandas>=1.1.4
+seaborn>=0.11.0
+tqdm>=4.64.0
+psutil
+
+# Optional
+# pycocotools>=2.0.6     # COCO mAP (save_json)
+# onnx>=1.12.0           # ONNX export

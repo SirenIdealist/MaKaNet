@@ -1,0 +1,3 @@
+# MaKaNet training losses
+seg_bce_weight: 0.4  # lambda in [0, 1]. Dice receives 1 - lambda.
+mask_kpt_constraint: 2.0  # Weight of the mask-aware keypoint loss

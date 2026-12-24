@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68,<81"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "makanet"
+version = "0.1.0"
+description = "Mask-aware keypoint alignment network for joint detection, segmentation, and pose estimation"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "MaKaNet contributors" }]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+keywords = ["computer vision", "object detection", "segmentation", "keypoints", "YOLOv8"]
+requires-python = ">=3.8"
+dependencies = [
+  "setuptools>=68,<81",
+  "ultralytics==8.0.124",
+  "torch>=1.8",
+  "torchvision>=0.9",
+  "numpy>=1.21",
+  "opencv-python>=4.6",
+  "Pillow>=7.1",
+  "PyYAML>=5.3",
+  "scipy>=1.4",
+  "matplotlib>=3.2",
+  "pandas>=1.1",
+  "seaborn>=0.11",
+  "tqdm>=4.64",
+  "psutil",
+]
+[project.urls]
+Homepage = "https://github.com/SirenIdealist/MaKaNet"
+Issues = "https://github.com/SirenIdealist/MaKaNet/issues"
+Repository = "https://github.com/SirenIdealist/MaKaNet"
+[tool.setuptools.packages.find]
+include = ["makanet*"]
+
+[tool.setuptools.package-data]
+"makanet.cfg" = ["default.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

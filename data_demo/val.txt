@@ -1,0 +1,10 @@
+./images/val/overlook_view_2_000299.jpg
+./images/val/overlook_view_1_000318.jpg
+./images/val/overlook_view_2_000301.jpg
+./images/val/horizon_view_2_000180.jpg
+./images/val/overlook_view_1_000316.jpg
+./images/val/overlook_view_1_000317.jpg
+./images/val/overlook_view_2_000274.jpg
+./images/val/overlook_view_2_000292.jpg
+./images/val/overlook_view_2_000298.jpg
+./images/val/overlook_view_2_000300.jpg

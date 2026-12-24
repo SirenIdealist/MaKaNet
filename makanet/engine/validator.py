@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+from multiprocessing.pool import ThreadPool
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from ultralytics.yolo.utils import LOGGER, NUM_THREADS, ops
+from ultralytics.yolo.utils.checks import check_requirements
+from ultralytics.yolo.utils.metrics import OKS_SIGMA, box_iou, kpt_iou, mask_iou
+from ultralytics.yolo.utils.plotting import output_to_target
+from ultralytics.yolo.utils.torch_utils import de_parallel
+from ultralytics.yolo.v8.detect import DetectionValidator
+
+from makanet.cfg import MAKANET_CUSTOM_DEFAULTS, MAKANET_CUSTOM_KEYS
+from makanet.data.build import build_yolo_dataset
+from makanet.utils.metrics import MaKaNetMetrics
+from makanet.utils.plotting import plot_images
+
+__all__ = ['MaKaNetValidator']
+
+
+class MaKaNetValidator(DetectionValidator):
+    """Validator for the ``segment_pose`` task (reports box / mask / pose metrics)."""
+
+    def __init__(self, dataloader=None, save_dir=None, pbar=None, args=None, _callbacks=None):
+        # Ultralytics 8.0.124 expects its configuration namespace directly.
+        custom = {k: getattr(args, k) for k in MAKANET_CUSTOM_KEYS if hasattr(args, k)}
+        super().__init__(dataloader, save_dir, pbar, args, _callbacks)
+        self.args.task = 'makanet'
+        for k, default in MAKANET_CUSTOM_DEFAULTS.items():
+            setattr(self.args, k, custom.get(k, default))
+        self.metrics = MaKaNetMetrics(save_dir=self.save_dir, on_plot=self.on_plot)
+
+    def build_dataset(self, img_path, mode='val', batch=None):
+        """Build a MaKaNet segment_pose dataset (segments + keypoints together)."""
+        gs = max(int(de_parallel(self.model).stride if self.model else 0), 32)
+        return build_yolo_dataset(self.args, img_path, batch, self.data, mode=mode, stride=gs)
+
+    def preprocess(self, batch):
+        batch = super().preprocess(batch)
+        batch['masks'] = batch['masks'].to(self.device).float()
+        batch['keypoints'] = batch['keypoints'].to(self.device).float()
+        return batch
+
+    def init_metrics(self, model):
+        super().init_metrics(model)
+        self.plot_masks = []
+        if self.args.save_json:
+            check_requirements('pycocotools>=2.0.6')
+            self.process = ops.process_mask_upsample
+        else:
+            self.process = ops.process_mask
+
+        # kpt_shape is read from the dataset config (not model.yaml): during validation
+        # the model is wrapped in AutoBackend, which has no ``yaml`` attribute.
+        self.kpt_shape = self.data.get('kpt_shape', [17, 3])
+        is_coco_type_pose = self.kpt_shape == [17, 3]
+        nkpt, ndim = self.kpt_shape
+        self.sigma = OKS_SIGMA if is_coco_type_pose else np.ones(nkpt) / nkpt
+
+    def get_desc(self):
+        return ('%22s' + '%11s' * 14) % ('Class', 'Images', 'Instances', 'Box(P', 'R', 'mAP50', 'mAP50-95)',
+                                         'Mask(P', 'R', 'mAP50', 'mAP50-95)', 'Pose(P', 'R', 'mAP50', 'mAP50-95)')
+
+    def postprocess(self, preds):
+        p = ops.non_max_suppression(preds[0],
+                                    self.args.conf,
+                                    self.args.iou,
+                                    labels=self.lb,
+                                    multi_label=True,
+                                    agnostic=self.args.single_cls,
+                                    max_det=self.args.max_det,
+                                    nc=self.nc)
+        proto = preds[1][-2] if len(preds[1]) == 4 else preds[1]
+        return p, proto
+
+    def update_metrics(self, preds, batch):
+        """Unified dynamic keypoint + mask + box statistics."""
+        nkpt, ndim = self.kpt_shape
+        nk = nkpt * ndim  # number of keypoint columns at the end of each prediction row
+
+        for si, (pred, proto) in enumerate(zip(preds[0], preds[1])):
+            idx = batch['batch_idx'] == si
+            cls = batch['cls'][idx]
+            bbox = batch['bboxes'][idx]
+            kpts = batch['keypoints'][idx]
+
+            nl, npr = cls.shape[0], pred.shape[0]
+            shape = batch['ori_shape'][si]
+
+            correct_masks = torch.zeros(npr, self.niou, dtype=torch.bool, device=self.device)
+            correct_kpts = torch.zeros(npr, self.niou, dtype=torch.bool, device=self.device)
+            correct_bboxes = torch.zeros(npr, self.niou, dtype=torch.bool, device=self.device)
+            self.seen += 1
+
+            if npr == 0:
+                if nl:
+                    self.stats.append(
+                        (correct_bboxes, correct_masks, correct_kpts, *torch.zeros((2, 0), device=self.device),
+                         cls.squeeze(-1)))
+                    if self.args.plots:
+                        self.confusion_matrix.process_batch(detections=None, labels=cls.squeeze(-1))
+                continue
+
+            # separate the mask-coefficient columns from the trailing keypoint columns
+            if nk > 0:
+                mask_coeff_cols = pred[:, 6:-nk] if pred.shape[1] > 6 + nk else pred[:, 6:6]
+            else:
+                mask_coeff_cols = pred[:, 6:]
+
+            midx = [si] if self.args.overlap_mask else idx
+            gt_masks = batch['masks'][midx]
+
+            pred_masks = self.process(proto, mask_coeff_cols, pred[:, :4], shape=batch['img'][si].shape[1:])
+
+            if self.args.single_cls:
+                pred[:, 5] = 0
+
+            predn = pred.clone()
+            ops.scale_boxes(batch['img'][si].shape[1:], predn[:, :4], shape, ratio_pad=batch['ratio_pad'][si])
+
+            if nk > 0:
+                pred_kpts = predn[:, -nk:].view(npr, nkpt, ndim)
+                ops.scale_coords(batch['img'][si].shape[1:], pred_kpts, shape, ratio_pad=batch['ratio_pad'][si])
+            else:
+                pred_kpts = torch.zeros((npr, 0, 0), device=pred.device)
+
+            if nl:
+                height, width = batch['img'].shape[2:]
+                tbox = ops.xywh2xyxy(bbox) * torch.tensor((width, height, width, height), device=self.device)
+                ops.scale_boxes(batch['img'][si].shape[1:], tbox, shape, ratio_pad=batch['ratio_pad'][si])
+                labelsn = torch.cat((cls, tbox), 1)
+
+                correct_bboxes = self._process_batch(predn, labelsn)
+                correct_masks = self._process_batch(predn, labelsn, pred_masks, gt_masks,
+                                                    overlap=self.args.overlap_mask, masks=True)
+                if nkpt > 0:
+                    tkpts = kpts.clone()
+                    if tkpts.shape[-1] >= 2:
+                        tkpts[..., 0] *= width
+                        tkpts[..., 1] *= height
+                    tkpts = ops.scale_coords(batch['img'][si].shape[1:], tkpts, shape,
+                                             ratio_pad=batch['ratio_pad'][si])
+                    correct_kpts = self._process_batch(predn[:, :6], labelsn,
+                                                       pred_kpts=pred_kpts, gt_kpts=tkpts)
+                if self.args.plots:
+                    self.confusion_matrix.process_batch(predn, labelsn)
+
+            self.stats.append((correct_bboxes, correct_masks, correct_kpts,
+                               pred[:, 4], pred[:, 5], cls.squeeze(-1)))
+
+            pred_masks_vis = torch.as_tensor(pred_masks, dtype=torch.uint8)
+            if self.args.plots and self.batch_i < 3:
+                self.plot_masks.append(pred_masks_vis[:15].cpu())
+
+            if self.args.save_json:
+                pm = ops.scale_image(pred_masks_vis.permute(1, 2, 0).contiguous().cpu().numpy(),
+                                     shape, ratio_pad=batch['ratio_pad'][si])
+                self.pred_to_json(predn, batch['im_file'][si], pm)
+
+    def finalize_metrics(self, *args, **kwargs):
+        self.metrics.speed = self.speed
+        self.metrics.confusion_matrix = self.confusion_matrix
+
+    def _process_batch(self, detections, labels, pred_masks=None, gt_masks=None,
+                       overlap=False, masks=False, pred_kpts=None, gt_kpts=None):
+        if pred_kpts is not None and gt_kpts is not None:
+            area = ops.xyxy2xywh(labels[:, 1:])[:, 2:].prod(1) * 0.53
+            iou = kpt_iou(gt_kpts, pred_kpts, sigma=self.sigma, area=area)
+        elif masks:
+            if overlap:
+                nl = len(labels)
+                index = torch.arange(nl, device=gt_masks.device).view(nl, 1, 1) + 1
+                gt_masks = gt_masks.repeat(nl, 1, 1)
+                gt_masks = torch.where(gt_masks == index, 1.0, 0.0)
+            if gt_masks.shape[1:] != pred_masks.shape[1:]:
+                gt_masks = F.interpolate(gt_masks[None], pred_masks.shape[1:], mode='bilinear', align_corners=False)[0]
+                gt_masks = gt_masks.gt_(0.5)
+            iou = mask_iou(gt_masks.view(gt_masks.shape[0], -1), pred_masks.view(pred_masks.shape[0], -1))
+        else:
+            iou = box_iou(labels[:, 1:], detections[:, :4])
+
+        correct = np.zeros((detections.shape[0], self.iouv.shape[0])).astype(bool)
+        correct_class = labels[:, 0:1] == detections[:, 5]
+        for i in range(len(self.iouv)):
+            x = torch.where((iou >= self.iouv[i]) & correct_class)
+            if x[0].shape[0]:
+                matches = torch.cat((torch.stack(x, 1), iou[x[0], x[1]][:, None]), 1).cpu().numpy()
+                if x[0].shape[0] > 1:
+                    matches = matches[matches[:, 2].argsort()[::-1]]
+                    matches = matches[np.unique(matches[:, 1], return_index=True)[1]]
+                    matches = matches[np.unique(matches[:, 0], return_index=True)[1]]
+                correct[matches[:, 1].astype(int), i] = True
+        return torch.tensor(correct, dtype=torch.bool, device=detections.device)
+
+    def plot_val_samples(self, batch, ni):
+        plot_images(batch['img'],
+                    batch['batch_idx'],
+                    batch['cls'].squeeze(-1),
+                    batch['bboxes'],
+                    batch['masks'],
+                    kpts=batch['keypoints'],
+                    paths=batch['im_file'],
+                    fname=self.save_dir / f'val_batch{ni}_labels.jpg',
+                    names=self.names,
+                    on_plot=self.on_plot)
+
+    def plot_predictions(self, batch, preds, ni):
+        nkpt, ndim = self.kpt_shape
+        nk = nkpt * ndim
+        if nk > 0:
+            pred_kpts = torch.cat([p[:, -nk:].view(-1, nkpt, ndim)[:15] for p in preds[0]], 0)
+        else:
+            pred_kpts = torch.zeros((0, 0, 0), device=preds[0][0].device)
+
+        plot_images(batch['img'],
+                    *output_to_target(preds[0], max_det=15),
+                    torch.cat(self.plot_masks, dim=0) if len(self.plot_masks) else self.plot_masks,
+                    kpts=pred_kpts,
+                    paths=batch['im_file'],
+                    fname=self.save_dir / f'val_batch{ni}_pred.jpg',
+                    names=self.names,
+                    on_plot=self.on_plot)
+        self.plot_masks.clear()
+
+    def pred_to_json(self, predn, filename, pred_masks):
+        from pycocotools.mask import encode  # noqa
+
+        def single_encode(x):
+            rle = encode(np.asarray(x[:, :, None], order='F', dtype='uint8'))[0]
+            rle['counts'] = rle['counts'].decode('utf-8')
+            return rle
+
+        stem = Path(filename).stem
+        image_id = int(stem) if stem.isnumeric() else stem
+        box = ops.xyxy2xywh(predn[:, :4])
+        box[:, :2] -= box[:, 2:] / 2
+        pred_masks = np.transpose(pred_masks, (2, 0, 1))
+        with ThreadPool(NUM_THREADS) as pool:
+            rles = pool.map(single_encode, pred_masks)
+        for i, (p, b) in enumerate(zip(predn.tolist(), box.tolist())):
+            self.jdict.append({
+                'image_id': image_id,
+                'category_id': self.class_map[int(p[5])],
+                'bbox': [round(x, 3) for x in b],
+                'score': round(p[4], 5),
+                'segmentation': rles[i]})
+
+    def eval_json(self, stats):
+        if self.args.save_json and self.is_coco and len(self.jdict):
+            anno_json = self.data['path'] / 'annotations/instances_val2017.json'
+            pred_json = self.save_dir / 'predictions.json'
+            try:
+                check_requirements('pycocotools>=2.0.6')
+                from pycocotools.coco import COCO  # noqa
+                from pycocotools.cocoeval import COCOeval  # noqa
+                for x in (anno_json, pred_json):
+                    assert x.is_file(), f'{x} file not found'
+                anno = COCO(str(anno_json))
+                pred = anno.loadRes(str(pred_json))
+                for i, ev in enumerate([COCOeval(anno, pred, 'bbox'), COCOeval(anno, pred, 'segm')]):
+                    if self.is_coco:
+                        ev.params.imgIds = [int(Path(x).stem) for x in self.dataloader.dataset.im_files]
+                    ev.evaluate()
+                    ev.accumulate()
+                    ev.summarize()
+                    idx = i * 4 + 2
+                    stats[self.metrics.keys[idx + 1]], stats[self.metrics.keys[idx]] = ev.stats[:2]
+            except Exception as e:
+                LOGGER.warning(f'pycocotools unable to run: {e}')
+        return stats
